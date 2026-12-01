@@ -21,6 +21,7 @@
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import re
@@ -125,17 +126,20 @@ class LLMError(RuntimeError):
 
 
 def mask_base_url(base_url: str) -> str:
-    """脱敏展示：只保留 scheme://host[:port]，不含路径/查询参数（可能含令牌）。"""
+    """脱敏展示：只保留 scheme://host[:port]，不含用户名/密码、路径/查询参数（可能含令牌）。"""
     text = str(base_url or "").strip()
     if not text:
         return ""
     try:
         parsed = urlsplit(text)
+        hostname = parsed.hostname or ""
+        port = parsed.port
     except ValueError:
-        return text.split("?", 1)[0]
-    if not parsed.scheme or not parsed.netloc:
-        return text.split("?", 1)[0]
-    return f"{parsed.scheme}://{parsed.netloc}"
+        return text.split("?", 1)[0].rsplit("@", 1)[-1]
+    if not parsed.scheme or not hostname:
+        return text.split("?", 1)[0].rsplit("@", 1)[-1]
+    host = f"[{hostname}]" if ":" in hostname else hostname
+    return f"{parsed.scheme}://{host}" + (f":{port}" if port is not None else "")
 
 
 def normalize_base_url(base_url: Any) -> str:
@@ -143,18 +147,80 @@ def normalize_base_url(base_url: Any) -> str:
     return str(base_url or "").strip().rstrip("/")
 
 
-def _ensure_http_url(base_url: Any) -> str:
-    value = normalize_base_url(base_url)
-    if not value:
-        return ""
-    lowered = value.lower()
-    if not (lowered.startswith("http://") or lowered.startswith("https://")):
+_HOSTNAME_RE = re.compile(r"^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.?$")
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _invalid_url(message: str, value: str) -> LLMError:
+    return LLMError(
+        f"{message}：{mask_base_url(value)[:120]}",
+        code=CODE_INVALID_CONFIG,
+        status_code=400,
+    )
+
+
+def _split_http_url(value: str) -> Tuple[str, str, Optional[int], str]:
+    """解析 http(s) 地址为 (scheme, ascii_host, port, path)。
+
+    拒绝 ``@``（``vendor@real-host`` 会把请求连同密钥发到 ``@`` 之后的主机）、查询参数/片段
+    （端点路径拼在末尾，带查询参数的 base_url 本就不可用）、空主机、非法端口与
+    空白/控制字符/反斜杠（各 URL 解析器对它们处理不一致）。
+    """
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F or ch == "\\" for ch in value):
+        raise _invalid_url("base_url 不能包含空白、控制字符或反斜杠", value)
+    if "@" in value:
+        raise _invalid_url("base_url 不允许包含 @（用户名/密码），请填写服务商的真实地址", value)
+    if "?" in value or "#" in value:
+        raise _invalid_url("base_url 不能包含查询参数或 #片段", value)
+    try:
+        parsed = urlsplit(value)
+    except ValueError as exc:
+        raise _invalid_url("base_url 格式不正确", value) from exc
+    scheme = parsed.scheme.lower()
+    if scheme not in _DEFAULT_PORTS:
         raise LLMError(
-            f"base_url 必须以 http:// 或 https:// 开头：{value[:120]}",
+            f"base_url 必须以 http:// 或 https:// 开头：{mask_base_url(value)[:120]}",
             code=CODE_INVALID_CONFIG,
             status_code=400,
         )
-    return value
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
+        raise _invalid_url("base_url 不允许包含用户名/密码（@ 之前的部分），请填写服务商的真实地址", value)
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise _invalid_url("base_url 端口不正确", value) from exc
+    hostname = parsed.hostname or ""
+    if not hostname:
+        raise _invalid_url("base_url 缺少主机名", value)
+    if ":" in hostname:
+        try:
+            host = ipaddress.IPv6Address(hostname).compressed
+        except ValueError as exc:
+            raise _invalid_url("base_url 主机名格式不正确", value) from exc
+    else:
+        try:
+            host = hostname.encode("idna").decode("ascii").lower()
+        except UnicodeError as exc:
+            raise _invalid_url("base_url 主机名格式不正确", value) from exc
+        if not _HOSTNAME_RE.match(host):
+            raise _invalid_url("base_url 主机名格式不正确", value)
+    return scheme, host, port, parsed.path
+
+
+def _canonical_http_url(value: Any) -> str:
+    """校验并只用 scheme / host / port / path 重建地址。"""
+    text = normalize_base_url(value)
+    if not text:
+        return ""
+    scheme, host, port, path = _split_http_url(text)
+    authority = f"[{host}]" if ":" in host else host
+    if port is not None and port != _DEFAULT_PORTS[scheme]:
+        authority += f":{port}"
+    return f"{scheme}://{authority}{path}".rstrip("/")
+
+
+def _ensure_http_url(base_url: Any) -> str:
+    return _canonical_http_url(base_url)
 
 
 def openai_chat_url(base_url: str) -> str:
@@ -178,6 +244,39 @@ def anthropic_chat_url(base_url: str) -> str:
     if lowered.endswith("/v1"):
         return base + "/messages"
     return base + "/v1/messages"
+
+
+def _request_base_url(provider: Dict[str, Any]) -> str:
+    """请求前按同一规则重建 provider 地址：旧版本存下的带 userinfo 地址在此拒绝，不发送密钥。"""
+    base = _canonical_http_url(provider.get("base_url"))
+    if not base:
+        raise LLMError(
+            f"模型 API 未配置 base_url（provider={provider.get('provider_id') or ''}）",
+            code=CODE_NOT_CONFIGURED,
+        )
+    return base
+
+
+def _bind_request_url(url: str) -> Any:
+    """把请求地址解析为实际发送的 ``httpx.URL``，并用 httpx 自身的解析结果核对主机/端口/无 userinfo。"""
+    canonical = _canonical_http_url(url)
+    if not canonical or canonical != normalize_base_url(url):
+        raise _invalid_url("模型 API 请求地址不合法", url)
+    scheme, host, port, _path = _split_http_url(canonical)
+    try:
+        target = httpx.URL(canonical)
+        target_host = target.raw_host.decode("ascii").lower()
+    except Exception as exc:  # noqa: BLE001 - 任何解析差异都视为不合法
+        raise _invalid_url("模型 API 请求地址不合法", url) from exc
+    default_port = _DEFAULT_PORTS[scheme]
+    if (
+        target.userinfo
+        or target.scheme != scheme
+        or target_host != host
+        or (target.port or default_port) != (port or default_port)
+    ):
+        raise _invalid_url("模型 API 请求地址不合法", url)
+    return target
 
 
 def _now_ts() -> int:
@@ -957,13 +1056,14 @@ class LLMService:
         if httpx is None:  # pragma: no cover - venv 一定有
             raise LLMError("httpx 未安装，无法调用模型 API", code=CODE_NETWORK)
         provider_id = str(provider.get("provider_id") or "")
+        target = _bind_request_url(url)
         host = mask_base_url(url)
         started = time.monotonic()
         try:
             with httpx.Client(
                 timeout=httpx.Timeout(timeout, connect=min(CONNECT_TIMEOUT, timeout))
             ) as client:
-                response = client.post(url, headers=headers, json=payload)
+                response = client.post(target, headers=headers, json=payload)
         except httpx.TimeoutException as exc:
             log.warning(
                 "模型 API 超时：provider_id=%s kind=%s host=%s timeout=%ss",
@@ -1064,7 +1164,7 @@ class LLMService:
         temperature: float,
         timeout: float,
     ) -> str:
-        url = openai_chat_url(provider["base_url"])
+        url = openai_chat_url(_request_base_url(provider))
         payload = {
             "model": model,
             "messages": [
@@ -1139,8 +1239,9 @@ class LLMService:
         }
         if system_parts:
             payload["system"] = "\n\n".join(system_parts)
+        url = anthropic_chat_url(_request_base_url(provider))
         body = self._post_json(
-            anthropic_chat_url(provider["base_url"]),
+            url,
             self._request_headers(provider, "anthropic"),
             payload,
             timeout,
